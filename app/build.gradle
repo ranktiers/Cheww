@@ -1,0 +1,52 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'com.patricia.overlay'
+    compileSdk 35
+
+    defaultConfig {
+        applicationId 'com.patricia.overlay'
+        minSdk 26
+        targetSdk 35
+        versionCode 1
+        versionName '1.0.0'
+
+        ndk {
+            abiFilters 'arm64-v8a'
+        }
+    }
+
+    signingConfigs {
+        release {
+            storeFile rootProject.file('keystore/patricia-overlay-release.jks')
+            storePassword System.getenv('RELEASE_STORE_PASSWORD') ?: 'patricia-overlay'
+            keyAlias System.getenv('RELEASE_KEY_ALIAS') ?: 'patricia-overlay'
+            keyPassword System.getenv('RELEASE_KEY_PASSWORD') ?: 'patricia-overlay'
+        }
+    }
+
+    buildTypes {
+        debug {
+            minifyEnabled false
+        }
+        release {
+            minifyEnabled false
+            signingConfig signingConfigs.release
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    packaging {
+        jniLibs {
+            // Extract libpatricia.so so the app can execute it from nativeLibraryDir.
+            useLegacyPackaging true
+        }
+    }
+}

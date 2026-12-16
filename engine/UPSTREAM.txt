@@ -1,0 +1,2 @@
+Patricia 5.1 engine source, copied from https://github.com/Adam-Kulju/Patricia tag 5.1 (commit f1ee427).
+License: MIT (see LICENSE).

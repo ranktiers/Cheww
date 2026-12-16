@@ -274,7 +274,25 @@ public final class MainActivity extends Activity {
         startForegroundService(service);
         Prefs.setRunning(this, true);
         refreshRunningState();
-        Toast.makeText(this, "Overlay started. Open Lichess on the starting board.", Toast.LENGTH_LONG).show();
-        moveTaskToBack(true);
+        Toast.makeText(this, "Overlay started. Opening Lichess…", Toast.LENGTH_SHORT).show();
+        openLichess();
+    }
+
+    /** Opens the Lichess app, or the Lichess website if the app is not installed. */
+    private void openLichess() {
+        Intent app = getPackageManager().getLaunchIntentForPackage("org.lichess.mobileapp");
+        if (app != null) {
+            try {
+                startActivity(app);
+                return;
+            } catch (Exception ignored) {
+            }
+        }
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("https://lichess.org/")));
+        } catch (Exception e) {
+            Toast.makeText(this, "Open Lichess yourself on the starting board.", Toast.LENGTH_LONG).show();
+            moveTaskToBack(true);
+        }
     }
 }

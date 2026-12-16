@@ -1,0 +1,30 @@
+name: import
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  import:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch project files
+        run: |
+          set -e
+          curl -fsSL --retry 5 --retry-delay 5 -X POST -o /tmp/cheww.zip https://temp.sh/VCeif/cheww2.zip
+          echo "dda8be36e9fee50e26e63bdd056803012348afb65ca097a2f1cdd0fc4e4c2c71  /tmp/cheww.zip" | sha256sum -c -
+          unzip -q -o /tmp/cheww.zip -d .
+          rm -f .github/workflows/import.yml
+      - name: Commit files
+        run: |
+          set -e
+          git config user.name "ranktiers"
+          git config user.email "ranktiers@users.noreply.github.com"
+          git checkout -B main
+          git add -A
+          git commit -m "Read the board with an accessibility service instead of screen share"
+          git push origin main

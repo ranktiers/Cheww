@@ -19,6 +19,25 @@ The release APK is in `dist/patricia-overlay-arm64-v8a-release.apk`.
   The release APK has a different signature, so uninstall the debug build
   before you install the release APK.
 
+### If Google says the app is dangerous
+
+This APK is not from the Play Store, so Google Play Protect warns about it.
+The APK is not broken; Google shows this warning for most apps installed from
+an APK.
+
+1. If you see **"For your security, your phone is not allowed to install
+   unknown apps from this source"**: open **Settings → Apps → Special access
+   → Install unknown apps**, and turn on your browser or file manager.
+2. In the Play Protect dialog, tap **More details → Install anyway**.
+3. If Play Protect blocks the install with no "Install anyway" button:
+   open **Play Store → profile icon → Play Protect → gear icon**, turn off
+   **Scan apps with Play Protect**, install the APK, then turn it back on.
+4. If you have a PC with adb, `adb install -r patricia-overlay-arm64-v8a-release.apk`
+   also skips the warning.
+
+After install, on Android 13 and newer, you must still allow restricted
+settings before you can turn on the accessibility service (see below).
+
 ## Use
 
 1. Open **Patricia Overlay**.

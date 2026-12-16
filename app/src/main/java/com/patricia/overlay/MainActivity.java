@@ -6,6 +6,7 @@ import android.app.Activity;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
+import android.media.projection.MediaProjectionConfig;
 import android.media.projection.MediaProjectionManager;
 import android.net.Uri;
 import android.os.Build;
@@ -234,7 +235,16 @@ public final class MainActivity extends Activity {
             return;
         }
         try {
-            startActivityForResult(manager.createScreenCaptureIntent(), REQ_CAPTURE);
+            Intent consent;
+            if (Build.VERSION.SDK_INT >= 34) {
+                // Ask for the whole screen only. Single-app capture can resize
+                // and letterbox the image, which breaks board detection.
+                consent = manager.createScreenCaptureIntent(
+                        MediaProjectionConfig.createConfigForDefaultDisplay());
+            } else {
+                consent = manager.createScreenCaptureIntent();
+            }
+            startActivityForResult(consent, REQ_CAPTURE);
         } catch (Exception e) {
             Toast.makeText(this, "Could not open the screen capture dialog.", Toast.LENGTH_LONG).show();
         }

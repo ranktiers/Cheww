@@ -28,8 +28,18 @@ public final class BoardDetector {
     }
 
     private static final int WORK_MAX_EDGE = 480;
+    // Final check uses median colours, so a few odd squares (last-move
+    // highlight, arrows, coordinates, the overlay panel) do not break it.
     private static final double ACCEPT_THRESHOLD = 18.0;
+    // The inner grid lines of a real board show a clear colour step.
+    private static final double EDGE_THRESHOLD = 9.0;
     private static final double NOISE_FLOOR = 16.0;
+    // The quick search expects the board to be at least 46% of the screen
+    // width; the slower fallback search goes down to about a third.
+    private static final double FAST_BOARD_FRACTION = 0.46;
+    private static final double MIN_BOARD_FRACTION = 0.36;
+    // Coarse search score needed to try the quick path.
+    private static final double FAST_THRESHOLD = 7.5;
 
     private static final class Candidate {
         final int x;
@@ -75,8 +85,16 @@ public final class BoardDetector {
         if (argb == null || width < 96 || height < 96 || argb.length < width * height) {
             return null;
         }
+        Board board = locateFast(argb, width, height);
+        if (board != null) return board;
+        return locateRobust(argb, width, height);
+    }
 
-        // Coarse search on a smaller copy.
+    /**
+     * Quick search used on every frame. It takes the single best coarse
+     * candidate and aligns it on the full frame.
+     */
+    private static Board locateFast(int[] argb, int width, int height) {
         float scale = Math.min(1f, WORK_MAX_EDGE / (float) Math.max(width, height));
         int ww = Math.max(32, Math.round(width * scale));
         int wh = Math.max(32, Math.round(height * scale));
@@ -84,7 +102,7 @@ public final class BoardDetector {
         Integrals work = buildIntegrals(workPixels, ww, wh);
 
         int minDim = Math.min(ww, wh);
-        int minCell = Math.max(7, (int) Math.floor(minDim * 0.46 / 8.0));
+        int minCell = Math.max(7, (int) Math.floor(minDim * FAST_BOARD_FRACTION / 8.0));
         int maxCell = minDim / 8;
         if (maxCell < minCell) return null;
 
@@ -102,19 +120,10 @@ public final class BoardDetector {
             }
         }
         if (best == null) return null;
-
+        // The coarse grid is sparse, so refine first and check the score after.
         best = refine(work, best, Math.max(3, best.cell / 2), 1);
-        if (best == null || best.score < ACCEPT_THRESHOLD) return null;
+        if (best == null || best.score < FAST_THRESHOLD) return null;
 
-        float left = best.x / scale;
-        float top = best.y / scale;
-        float side = best.side() / scale;
-        double confidence = best.score;
-
-        // Fine alignment on the full-resolution frame. The checker score is
-        // flat for offsets up to a few pixels, so the checker score only gives
-        // a start position per candidate cell size. The edge score looks at
-        // colour steps on the inner square lines and has a sharp peak.
         Integrals full = (scale < 0.999f) ? buildIntegrals(argb, width, height) : work;
         int fCell = Math.max(7, Math.round(best.cell / scale));
         int cellRange = (scale < 0.999f) ? 2 : 1;
@@ -129,18 +138,90 @@ public final class BoardDetector {
             int fy = clamp(baseY, 0, height - candSide);
             Candidate start = refine(full, new Candidate(fx, fy, cell, 0), 6, 0);
             Candidate aligned = refineEdge(argb, width, height, start, 2);
-            if (fullBest == null || aligned.score > fullBest.score) {
-                fullBest = aligned;
+            if (aligned == null || aligned.score < EDGE_THRESHOLD) continue;
+            double robust = checkerScoreRobust(full, aligned.x, aligned.y, aligned.cell, true);
+            if (robust < ACCEPT_THRESHOLD) continue;
+            double rank = aligned.score * Math.min(robust, 1000.0);
+            if (fullBest == null || rank > fullBest.score) {
+                fullBest = new Candidate(aligned.x, aligned.y, aligned.cell, rank);
             }
         }
-        if (fullBest != null && fullBest.score > 0) {
-            left = fullBest.x;
-            top = fullBest.y;
-            side = fullBest.side();
-            confidence = checkerScore(full, fullBest.x, fullBest.y, fullBest.cell, true);
+        if (fullBest == null) return null;
+        double confidence = checkerScoreRobust(full, fullBest.x, fullBest.y, fullBest.cell, true);
+        return new Board(fullBest.x, fullBest.y, fullBest.side(), confidence);
+    }
+
+    /**
+     * Slower fallback search. It keeps the best position for every cell size
+     * and checks each one, so it still finds the board when a highlight
+     * lowers the contrast or the overlay panel covers part of the board.
+     */
+    private static Board locateRobust(int[] argb, int width, int height) {
+        // Coarse search on a smaller copy. Keep the best position for every
+        // cell size: the largest score can sit on a wrong size when part of
+        // the board is covered or a square is highlighted.
+        float scale = Math.min(1f, WORK_MAX_EDGE / (float) Math.max(width, height));
+        int ww = Math.max(32, Math.round(width * scale));
+        int wh = Math.max(32, Math.round(height * scale));
+        int[] workPixels = (scale < 0.999f) ? downscale(argb, width, height, ww, wh) : argb;
+        Integrals work = buildIntegrals(workPixels, ww, wh);
+
+        int minDim = Math.min(ww, wh);
+        int minCell = Math.max(7, (int) Math.floor(minDim * MIN_BOARD_FRACTION / 8.0));
+        int maxCell = minDim / 8;
+        if (maxCell < minCell) return null;
+
+        Candidate[] perCell = new Candidate[maxCell - minCell + 1];
+        for (int cell = minCell; cell <= maxCell; cell++) {
+            int side = cell * 8;
+            int posStep = Math.max(2, cell / 3);
+            Candidate bestForCell = null;
+            for (int y = 0; y + side <= wh; y += posStep) {
+                for (int x = 0; x + side <= ww; x += posStep) {
+                    double score = checkerScore(work, x, y, cell, false);
+                    if (bestForCell == null || score > bestForCell.score) {
+                        bestForCell = new Candidate(x, y, cell, score);
+                    }
+                }
+            }
+            perCell[cell - minCell] = bestForCell;
         }
 
-        return new Board(left, top, side, confidence);
+        // Fine alignment on the full-resolution frame. The colour checker
+        // score is flat for offsets up to a few pixels, so it only gives a
+        // start position. The edge score looks at colour steps on the inner
+        // square lines and has a sharp peak. Every coarse candidate is tried
+        // and the final choice uses robust median colours plus the edges.
+        Integrals full = (scale < 0.999f) ? buildIntegrals(argb, width, height) : work;
+        Candidate best = null;
+        double bestRank = -1;
+        for (Candidate coarse : perCell) {
+            if (coarse == null) continue;
+            int fCell = Math.max(7, Math.round(coarse.cell / scale));
+            float centerX = (coarse.x + coarse.cell * 4f) / scale;
+            float centerY = (coarse.y + coarse.cell * 4f) / scale;
+            for (int dc = -2; dc <= 2; dc++) {
+                int cell = fCell + dc;
+                int candSide = cell * 8;
+                if (candSide > width || candSide > height) continue;
+                int fx = clamp(Math.round(centerX - candSide / 2f), 0, width - candSide);
+                int fy = clamp(Math.round(centerY - candSide / 2f), 0, height - candSide);
+                Candidate start = refine(full, new Candidate(fx, fy, cell, 0), 6, 0);
+                Candidate aligned = refineEdge(argb, width, height, start, 2);
+                if (aligned == null || aligned.score < EDGE_THRESHOLD) continue;
+                double robust = checkerScoreRobust(full, aligned.x, aligned.y, aligned.cell, true);
+                if (robust < ACCEPT_THRESHOLD) continue;
+                double rank = aligned.score * Math.min(robust, 1000.0);
+                if (best == null || rank > bestRank) {
+                    best = aligned;
+                    bestRank = rank;
+                }
+            }
+        }
+        if (best == null) return null;
+
+        double confidence = checkerScoreRobust(full, best.x, best.y, best.cell, true);
+        return new Board(best.x, best.y, best.side(), confidence);
     }
 
     /**
@@ -286,6 +367,69 @@ public final class BoardDetector {
         double varA = variance(aR, amR) + variance(aG, amG) + variance(aB, amB);
         double varB = variance(bR, bmR) + variance(bG, bmG) + variance(bB, bmB);
         return sep2 / (NOISE_FLOOR + varA + varB);
+    }
+
+    /**
+     * Like checkerScore, but uses median colours and median absolute
+     * deviation. A couple of highlighted or covered squares do not lower the
+     * score. It is only used on a few refined candidates, not on every coarse
+     * scan position, so the cost stays low.
+     */
+    private static double checkerScoreRobust(Integrals in, int x0, int y0, int cell, boolean tight) {
+        int patch = tight ? Math.max(2, cell / 12) : Math.max(2, cell / 6);
+        int inset = tight ? Math.max(1, cell / 16) : Math.max(2, cell / 7);
+        int patchArea = patch * patch;
+
+        double[] aR = new double[32], aG = new double[32], aB = new double[32];
+        double[] bR = new double[32], bG = new double[32], bB = new double[32];
+        int ai = 0, bi = 0;
+        double[] cR = new double[4], cG = new double[4], cB = new double[4];
+        for (int r = 0; r < 8; r++) {
+            for (int f = 0; f < 8; f++) {
+                int cx = x0 + f * cell;
+                int cy = y0 + r * cell;
+                int fx = cx + cell - inset - patch;
+                int fy = cy + cell - inset - patch;
+                cR[0] = boxMean(in.r, in.wp, cx + inset, cy + inset, patch, patch, patchArea);
+                cG[0] = boxMean(in.g, in.wp, cx + inset, cy + inset, patch, patch, patchArea);
+                cB[0] = boxMean(in.b, in.wp, cx + inset, cy + inset, patch, patch, patchArea);
+                cR[1] = boxMean(in.r, in.wp, fx, cy + inset, patch, patch, patchArea);
+                cG[1] = boxMean(in.g, in.wp, fx, cy + inset, patch, patch, patchArea);
+                cB[1] = boxMean(in.b, in.wp, fx, cy + inset, patch, patch, patchArea);
+                cR[2] = boxMean(in.r, in.wp, cx + inset, fy, patch, patch, patchArea);
+                cG[2] = boxMean(in.g, in.wp, cx + inset, fy, patch, patch, patchArea);
+                cB[2] = boxMean(in.b, in.wp, cx + inset, fy, patch, patch, patchArea);
+                cR[3] = boxMean(in.r, in.wp, fx, fy, patch, patch, patchArea);
+                cG[3] = boxMean(in.g, in.wp, fx, fy, patch, patch, patchArea);
+                cB[3] = boxMean(in.b, in.wp, fx, fy, patch, patch, patchArea);
+                double mr = median4(cR), mg = median4(cG), mb = median4(cB);
+                if (((r + f) & 1) == 0) {
+                    aR[ai] = mr; aG[ai] = mg; aB[ai] = mb; ai++;
+                } else {
+                    bR[bi] = mr; bG[bi] = mg; bB[bi] = mb; bi++;
+                }
+            }
+        }
+        double amR = median(aR), amG = median(aG), amB = median(aB);
+        double bmR = median(bR), bmG = median(bG), bmB = median(bB);
+        double sep2 = sq(amR - bmR) + sq(amG - bmG) + sq(amB - bmB);
+        double dispA = sq(mad(aR, amR)) + sq(mad(aG, amG)) + sq(mad(aB, amB));
+        double dispB = sq(mad(bR, bmR)) + sq(mad(bG, bmG)) + sq(mad(bB, bmB));
+        return sep2 / (NOISE_FLOOR + dispA + dispB);
+    }
+
+    private static double median(double[] v) {
+        double[] c = v.clone();
+        java.util.Arrays.sort(c);
+        int n = c.length;
+        return (n & 1) == 1 ? c[n / 2] : (c[n / 2 - 1] + c[n / 2]) * 0.5;
+    }
+
+    private static double mad(double[] v, double med) {
+        double[] d = new double[v.length];
+        for (int i = 0; i < v.length; i++) d[i] = Math.abs(v[i] - med);
+        java.util.Arrays.sort(d);
+        return d[d.length / 2];
     }
 
     private static double boxMean(int[] ii, int wp, int x, int y, int w, int h, int area) {

@@ -69,8 +69,13 @@ public final class OverlayService extends Service {
     private static final int CAPTURE_MAX_EDGE = 960;
     private static final long CAPTURE_PERIOD_FAST_MS = 140;
     private static final long CAPTURE_PERIOD_SLOW_MS = 650;
-    private static final long ACCESSIBILITY_MIN_PERIOD_MS = 380;
-    private static final long HIDE_DELAY_MS = 115;
+    private static final long ACCESSIBILITY_MIN_PERIOD_MS = 450;
+    // Short hide time: about 4 frames at 60 Hz. The overlay only disappears
+    // for this moment so a clean screenshot can be taken.
+    private static final long HIDE_DELAY_MS = 60;
+    // While the board is not found yet, the panel may sit on top of it. Hide
+    // the panel for one clean capture every this many fast ticks.
+    private static final int CLEAN_PROBE_EVERY = 6;
 
     private static final int TONE_INFO = 0xFF93C5FD;
     private static final int TONE_OK = 0xFF5EEAD4;
@@ -122,11 +127,13 @@ public final class OverlayService extends Service {
     private boolean autoPlaced;
     private boolean engineReady;
     private boolean panelCollapsed = false;
+    private int probeCounter = 0;
 
     // Worker-thread state, guarded by visionLock.
     private final Object visionLock = new Object();
     private PieceClassifier classifier;
     private GameTracker tracker;
+    private Frame lastProjectionFrame;
     private int lostCount = 0;
     private int rejectCount = 0;
     private int captureFailCount = 0;
@@ -144,12 +151,25 @@ public final class OverlayService extends Service {
             frameBusy = true;
             final int epoch = uiEpoch;
             final boolean hideArrows = hasSuggestions && arrowView != null;
-            final boolean hidePanel = shouldHidePanel();
-            if (hideArrows || hidePanel) {
+            boolean hidePanel = shouldHidePanel();
+            if (!hidePanel && boardScreenRect == null && panel != null) {
+                // Board not found yet and the panel may cover it: hide it for
+                // one clean capture now and then.
+                probeCounter++;
+                hidePanel = (probeCounter % CLEAN_PROBE_EVERY) == 0;
+            }
+            final boolean hidePanelNow = hidePanel;
+            if (hideArrows || hidePanelNow) {
                 mainHandler.post(() -> {
                     if (!sessionActive || destroyed) return;
-                    if (hideArrows && arrowView != null) arrowView.setVisibility(View.INVISIBLE);
-                    if (hidePanel && panel != null) panel.setVisibility(View.INVISIBLE);
+                    if (hideArrows && arrowView != null
+                            && arrowView.getVisibility() != View.INVISIBLE) {
+                        arrowView.setVisibility(View.INVISIBLE);
+                    }
+                    if (hidePanelNow && panel != null
+                            && panel.getVisibility() != View.INVISIBLE) {
+                        panel.setVisibility(View.INVISIBLE);
+                    }
                 });
                 workerHandler.postDelayed(() -> {
                     if (sessionActive && !destroyed) {
@@ -296,6 +316,7 @@ public final class OverlayService extends Service {
         pendingEngineFen = null;
         autoPlaced = false;
         panelCollapsed = false;
+        probeCounter = 0;
         boardScreenRect = null;
         panelRectScreen = new Rect();
         frameBusy = false;
@@ -305,6 +326,7 @@ public final class OverlayService extends Service {
         synchronized (visionLock) {
             classifier = null;
             tracker = null;
+            lastProjectionFrame = null;
             lostCount = 0;
             rejectCount = 0;
             captureFailCount = 0;
@@ -345,10 +367,14 @@ public final class OverlayService extends Service {
                 }
             };
             mediaProjection.registerCallback(projectionCallback, mainHandler);
-            imageReader = ImageReader.newInstance(capW, capH, PixelFormat.RGBA_8888, 3);
+            // Capture at the native screen size so the system never has to
+            // rescale or crop the mirrored display. The worker scales frames
+            // down before recognition.
+            imageReader = ImageReader.newInstance(screenW, screenH,
+                    PixelFormat.RGBA_8888, 3);
             int densityDpi = getResources().getDisplayMetrics().densityDpi;
             virtualDisplay = mediaProjection.createVirtualDisplay("PatriciaCapture",
-                    capW, capH, densityDpi, DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                    screenW, screenH, densityDpi, DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
                     imageReader.getSurface(), null, workerHandler);
             usingProjection = true;
         } else if (!PatriciaAccessibilityService.isConnected()) {
@@ -468,6 +494,7 @@ public final class OverlayService extends Service {
         synchronized (visionLock) {
             classifier = null;
             tracker = null;
+            lastProjectionFrame = null;
         }
         engineReady = false;
         currentPosition = null;
@@ -699,7 +726,7 @@ public final class OverlayService extends Service {
 
     private boolean shouldHidePanel() {
         RectF b = boardScreenRect;
-        if (b == null) return true;
+        if (b == null) return false;
         Rect p = panelRectScreen;
         if (p == null || p.width() <= 0 || p.height() <= 0) return false;
         return b.left < p.right && b.right > p.left && b.top < p.bottom && b.bottom > p.top;
@@ -747,8 +774,12 @@ public final class OverlayService extends Service {
     private void finishCapture(int epoch, Frame frame, int errorCode, String errorMessage) {
         mainHandler.post(() -> {
             if (!sessionActive || destroyed) return;
-            if (arrowView != null) arrowView.setVisibility(View.VISIBLE);
-            if (panel != null) panel.setVisibility(View.VISIBLE);
+            if (arrowView != null && arrowView.getVisibility() != View.VISIBLE) {
+                arrowView.setVisibility(View.VISIBLE);
+            }
+            if (panel != null && panel.getVisibility() != View.VISIBLE) {
+                panel.setVisibility(View.VISIBLE);
+            }
         });
 
         long nextDelay = hasSuggestions ? CAPTURE_PERIOD_SLOW_MS : CAPTURE_PERIOD_FAST_MS;
@@ -764,7 +795,7 @@ public final class OverlayService extends Service {
                 Log.e(TAG, "Frame processing failed", e);
             }
         } else if (errorCode == PatriciaAccessibilityService.ERROR_INTERVAL_SHORT) {
-            nextDelay = 220;
+            nextDelay = 420;
         } else if (errorCode == PatriciaAccessibilityService.ERROR_NO_ACCESS) {
             noAccessCount++;
             nextDelay = 400;
@@ -830,7 +861,12 @@ public final class OverlayService extends Service {
             Image image = imageReader.acquireLatestImage();
             if (image != null) {
                 try {
-                    frame = imageToFrame(image);
+                    Frame fresh = imageToScaledFrame(image);
+                    if (fresh != null) {
+                        lastProjectionFrame = fresh;
+                    }
+                } catch (Exception e) {
+                    Log.w(TAG, "Frame conversion failed", e);
                 } finally {
                     image.close();
                 }
@@ -838,51 +874,110 @@ public final class OverlayService extends Service {
         } catch (Exception e) {
             Log.w(TAG, "Frame capture failed", e);
         }
+        // A mirrored display only sends frames when the screen changes. On a
+        // still screen, read the last clean frame again so the board is still
+        // recognised.
+        frame = lastProjectionFrame;
         finishCapture(epoch, frame, 0, null);
     }
 
-    private Frame imageToFrame(Image image) {
+    /**
+     * Reads one RGBA projection image and scales it down to the capture size
+     * in one pass. It reads the plane buffer directly, so no full-size bitmap
+     * is allocated for each frame.
+     */
+    private Frame imageToScaledFrame(Image image) {
         int w = image.getWidth();
         int h = image.getHeight();
+        if (w <= 0 || h <= 0) return null;
         Image.Plane plane = image.getPlanes()[0];
         int pixelStride = plane.getPixelStride();
         int rowStride = plane.getRowStride();
         if (pixelStride != 4) return null;
         ByteBuffer buffer = plane.getBuffer();
+        int limit = buffer.limit();
+        if (limit < w * 4) return null;
+        int srcRowBytes = w * 4;
+        // The last row can be shorter than rowStride (no trailing padding).
+        long fullSize = (long) rowStride * h;
+        int maxRowStart = (int) Math.min((long) rowStride * (h - 1), limit - srcRowBytes);
+        if (maxRowStart < 0) return null;
 
-        try {
-            int rowPadding = Math.max(0, rowStride - pixelStride * w);
-            int paddedW = w + rowPadding / pixelStride;
-            Bitmap padded = Bitmap.createBitmap(paddedW, h, Bitmap.Config.ARGB_8888);
-            buffer.rewind();
-            padded.copyPixelsFromBuffer(buffer);
-            int[] all = new int[paddedW * h];
-            padded.getPixels(all, 0, paddedW, 0, 0, paddedW, h);
-            padded.recycle();
-            if (paddedW == w) return new Frame(w, h, all);
-            int[] argb = new int[w * h];
-            for (int y = 0; y < h; y++) {
-                System.arraycopy(all, y * paddedW, argb, y * w, w);
-            }
-            return new Frame(w, h, argb);
-        } catch (Exception e) {
-            // Fallback: read rows directly from the buffer.
-            buffer.rewind();
+        int outW = Math.min(capW, w);
+        int outH = Math.min(capH, h);
+        if (fullSize <= limit && outW == w && outH == h && pixelStride == 4) {
+            // No scaling needed.
             int[] argb = new int[w * h];
             for (int y = 0; y < h; y++) {
                 int rowStart = y * rowStride;
+                int base = y * w;
                 for (int x = 0; x < w; x++) {
-                    int off = rowStart + x * pixelStride;
-                    if (off + 3 >= buffer.limit()) break;
+                    int off = rowStart + x * 4;
                     int r = buffer.get(off) & 0xFF;
                     int g = buffer.get(off + 1) & 0xFF;
                     int b = buffer.get(off + 2) & 0xFF;
-                    int a = buffer.get(off + 3) & 0xFF;
-                    argb[y * w + x] = (a << 24) | (r << 16) | (g << 8) | b;
+                    argb[base + x] = 0xFF000000 | (r << 16) | (g << 8) | b;
                 }
             }
             return new Frame(w, h, argb);
         }
+
+        int[] bx0 = new int[outW];
+        int[] bx1 = new int[outW];
+        float[] wxs = new float[outW];
+        for (int x = 0; x < outW; x++) {
+            float sx = (x + 0.5f) * w / outW - 0.5f;
+            if (sx < 0f) sx = 0f;
+            if (sx > w - 1) sx = w - 1;
+            int x0 = (int) sx;
+            int x1 = Math.min(w - 1, x0 + 1);
+            bx0[x] = (int) Math.min((long) x0 * 4, srcRowBytes - 4);
+            bx1[x] = (int) Math.min((long) x1 * 4, srcRowBytes - 4);
+            wxs[x] = sx - x0;
+        }
+
+        int[] argb = new int[outW * outH];
+        for (int y = 0; y < outH; y++) {
+            float sy = (y + 0.5f) * h / outH - 0.5f;
+            if (sy < 0f) sy = 0f;
+            if (sy > h - 1) sy = h - 1;
+            int y0 = (int) sy;
+            int y1 = Math.min(h - 1, y0 + 1);
+            float wy = sy - y0;
+            int row0 = (int) Math.min((long) y0 * rowStride, maxRowStart);
+            int row1 = (int) Math.min((long) y1 * rowStride, maxRowStart);
+            float w0y = 1f - wy;
+            float w1y = wy;
+            int outBase = y * outW;
+            for (int x = 0; x < outW; x++) {
+                float wx = wxs[x];
+                int o00 = row0 + bx0[x];
+                int o10 = row0 + bx1[x];
+                int o01 = row1 + bx0[x];
+                int o11 = row1 + bx1[x];
+                float w00 = (1f - wx) * w0y;
+                float w10 = wx * w0y;
+                float w01 = (1f - wx) * w1y;
+                float w11 = wx * w1y;
+                int r = (int) ((buffer.get(o00) & 0xFF) * w00
+                        + (buffer.get(o10) & 0xFF) * w10
+                        + (buffer.get(o01) & 0xFF) * w01
+                        + (buffer.get(o11) & 0xFF) * w11 + 0.5f);
+                int g = (int) ((buffer.get(o00 + 1) & 0xFF) * w00
+                        + (buffer.get(o10 + 1) & 0xFF) * w10
+                        + (buffer.get(o01 + 1) & 0xFF) * w01
+                        + (buffer.get(o11 + 1) & 0xFF) * w11 + 0.5f);
+                int b = (int) ((buffer.get(o00 + 2) & 0xFF) * w00
+                        + (buffer.get(o10 + 2) & 0xFF) * w10
+                        + (buffer.get(o01 + 2) & 0xFF) * w01
+                        + (buffer.get(o11 + 2) & 0xFF) * w11 + 0.5f);
+                if (r > 255) r = 255;
+                if (g > 255) g = 255;
+                if (b > 255) b = 255;
+                argb[outBase + x] = 0xFF000000 | (r << 16) | (g << 8) | b;
+            }
+        }
+        return new Frame(outW, outH, argb);
     }
 
     private void processFrame(Frame f, int epoch) {
@@ -913,7 +1008,7 @@ public final class OverlayService extends Service {
                     (board.left + board.side) * sx, (board.top + board.side) * sy);
             boardScreenRect = sb;
 
-            if (!autoPlaced) {
+            if (!autoPlaced || shouldHidePanel()) {
                 autoPlaced = true;
                 mainHandler.post(() -> placePanelBelowBoard(epoch));
             }
@@ -1140,6 +1235,7 @@ public final class OverlayService extends Service {
     private void resetForCalibration(String message) {
         uiEpoch++;
         autoPlaced = false;
+        probeCounter = 0;
         boardScreenRect = null;
         activeRequestId.incrementAndGet();
         pendingEngineFen = null;

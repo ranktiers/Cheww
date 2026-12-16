@@ -4,9 +4,9 @@ An Android overlay that reads a Lichess board from the screen, runs the
 [Patricia 5.1](https://github.com/Adam-Kulju/Patricia) chess engine, and draws
 the best moves and arrows on top of the Lichess app.
 
-It does not use screen share (MediaProjection). It reads the screen through
-an Android accessibility service, so there is no screen share dialog and no
-cast icon.
+It uses screen capture (`MediaProjection`) for realtime board reading. An
+accessibility service is also used: it is the fallback screen reader if you
+deny screen capture.
 
 ## Install
 
@@ -26,16 +26,19 @@ The release APK is in `dist/patricia-overlay-arm64-v8a-release.apk`.
    time (0.50 s to 5.00 s). Tap **Start overlay**.
 3. Allow **display over other apps** when asked. Return to the app.
 4. Turn on **Patricia Overlay** in **Settings → Accessibility**. Return to the
-   app. The app asks for notification permission so the service can keep
-   running; the overlay still works if you deny notifications.
+   app.
    - On Android 13 and newer, the switch can be greyed out for apps installed
      from an APK. Open **Settings → Apps → Patricia Overlay → three dots →
      Allow restricted settings**, then turn the switch on.
-5. Open the **Lichess** app and show the board in the **starting position**
+5. Allow **screen capture** in the system dialog. This gives realtime frames.
+   If you deny it, the app uses accessibility screenshots instead, which are
+   slower. The app also asks for notification permission so the service can
+   keep running; the overlay still works if you deny notifications.
+6. Open the **Lichess** app and show the board in the **starting position**
    with your colour at the bottom (normal orientation). The overlay calibrates
    the pieces from that frame, then reads every move from the game. On your
    turn, Patricia starts and the arrows appear.
-6. Tap **Sync** after you start a new game or if the board gets out of step.
+7. Tap **Sync** after you start a new game or if the board gets out of step.
    Tap **White** / **Black** in the panel to switch colour (this also resets
    calibration). Tap **Stop** to close the overlay.
 
@@ -46,10 +49,12 @@ below the board.
 
 ## How it works
 
-- Screen reading via `PatriciaAccessibilityService` (`takeScreenshot`). The
-  service only takes screenshots; it does not read text or control other
-  apps. Frames are read at most once every 0.56 s and scaled to a 960 px long
-  edge.
+- Screen capture via `MediaProjection` in a foreground service. Frames are
+  read about every 0.14 s when no arrows are shown, and about every 0.65 s
+  while arrows are shown. Frames are scaled to a 960 px long edge.
+- If screen capture is denied, `PatriciaAccessibilityService`
+  (`takeScreenshot`) reads the screen instead. That service only takes
+  screenshots; it does not read text or control other apps.
 - `BoardDetector` finds the 8x8 board with a checker-pattern search and edge
   alignment. `PieceClassifier` learns the piece images and colours from the
   starting position, then classifies each square on every frame.
@@ -59,8 +64,8 @@ below the board.
 - `PatriciaEngine` runs the bundled engine binary through UCI with MultiPV.
   The top 1 or 3 moves are shown as numbered arrows (green, amber, blue) and
   as SAN moves with scores in the panel.
-- The arrows and any panel that overlaps the board are hidden for 115 ms
-  before each capture so the overlay does not see itself.
+- Arrows are hidden for 115 ms before a capture only while they are shown. A
+  panel that overlaps the board is hidden the same way.
 
 ## Fair play
 
@@ -103,10 +108,12 @@ supported. The APK contains only arm64-v8a native code.
 
 - The accessibility service must stay on while the overlay runs. If you turn
   it off, the overlay stops.
+- Screen capture asks for permission each time you start the overlay.
 - The board must be fully visible on screen and match the starting position
   when you calibrate. The app tracks the game from that frame onward; it does
   not read a position in the middle of a game.
 - The board theme can be any colour scheme, but the piece images must be the
   ones on screen when you calibrate, on that board size.
-- The overlay briefly hides its arrows during each screen read.
+- The overlay briefly hides its arrows during each screen read while arrows
+  are shown.
 - The app has not been tested on a phone yet.

@@ -6,6 +6,7 @@ import android.app.Activity;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
+import android.media.projection.MediaProjectionManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -23,6 +24,7 @@ import java.util.List;
 /** Permission flow, settings, and launch screen. */
 public final class MainActivity extends Activity {
 
+    private static final int REQ_CAPTURE = 41;
     private static final int REQ_NOTIFICATIONS = 42;
 
     private boolean pendingStart;
@@ -118,7 +120,7 @@ public final class MainActivity extends Activity {
                 // Still waiting for the accessibility service.
             } else {
                 pendingStart = false;
-                ensureNotificationThenStart();
+                ensureNotificationThenCapture();
             }
         }
         refreshRunningState();
@@ -184,7 +186,7 @@ public final class MainActivity extends Activity {
             return;
         }
         pendingStart = false;
-        ensureNotificationThenStart();
+        ensureNotificationThenCapture();
     }
 
     private boolean isAccessibilityEnabled() {
@@ -203,7 +205,7 @@ public final class MainActivity extends Activity {
         return false;
     }
 
-    private void ensureNotificationThenStart() {
+    private void ensureNotificationThenCapture() {
         if (Build.VERSION.SDK_INT >= 33
                 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
                 != PackageManager.PERMISSION_GRANTED
@@ -212,7 +214,7 @@ public final class MainActivity extends Activity {
             requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, REQ_NOTIFICATIONS);
             return;
         }
-        startOverlay();
+        launchCaptureConsent();
     }
 
     @Override
@@ -220,12 +222,44 @@ public final class MainActivity extends Activity {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
         if (requestCode == REQ_NOTIFICATIONS) {
             // The foreground service still runs if notifications are denied.
-            startOverlay();
+            launchCaptureConsent();
         }
     }
 
-    private void startOverlay() {
-        Intent service = OverlayService.startIntent(this,
+    private void launchCaptureConsent() {
+        MediaProjectionManager manager =
+                (MediaProjectionManager) getSystemService(MEDIA_PROJECTION_SERVICE);
+        if (manager == null) {
+            Toast.makeText(this, "Screen capture is not available on this device.", Toast.LENGTH_LONG).show();
+            return;
+        }
+        try {
+            startActivityForResult(manager.createScreenCaptureIntent(), REQ_CAPTURE);
+        } catch (Exception e) {
+            Toast.makeText(this, "Could not open the screen capture dialog.", Toast.LENGTH_LONG).show();
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode != REQ_CAPTURE) return;
+        if (resultCode == RESULT_OK && data != null) {
+            startOverlay(resultCode, data);
+            return;
+        }
+        if (isAccessibilityEnabled()) {
+            Toast.makeText(this, "Screen capture denied. Using accessibility screenshots, which are slower.",
+                    Toast.LENGTH_LONG).show();
+            startOverlay(0, null);
+        } else {
+            Toast.makeText(this, "Screen capture was not allowed. The overlay needs it to read the board.",
+                    Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void startOverlay(int resultCode, Intent data) {
+        Intent service = OverlayService.startIntent(this, resultCode, data,
                 sideWhite ? Side.WHITE : Side.BLACK, thinkMs, threeLines ? 3 : 1);
         startForegroundService(service);
         Prefs.setRunning(this, true);

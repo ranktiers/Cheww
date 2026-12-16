@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Patricia Overlay</string>
+    <string name="accessibility_label">Patricia Overlay</string>
+    <string name="accessibility_description">Reads the chess board on your screen to draw Patricia 5.1 move arrows on top. It does not read text or control other apps.</string>
 </resources>

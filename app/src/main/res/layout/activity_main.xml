@@ -70,7 +70,7 @@
                         style="@style/StepBody"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:text="Allow display over other apps and screen capture." />
+                        android:text="Allow display over other apps, then turn on Patricia Overlay in Accessibility. If the switch is greyed out, open App info, tap the three dots, and allow restricted settings." />
                 </LinearLayout>
             </LinearLayout>
 

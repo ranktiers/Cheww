@@ -12,22 +12,14 @@ import android.graphics.Bitmap;
 import android.graphics.PixelFormat;
 import android.graphics.Rect;
 import android.graphics.RectF;
-import android.hardware.display.DisplayManager;
-import android.hardware.display.VirtualDisplay;
-import android.media.Image;
-import android.media.ImageReader;
-import android.media.projection.MediaProjection;
-import android.media.projection.MediaProjectionManager;
 import android.os.Build;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.IBinder;
 import android.os.Looper;
 import android.provider.Settings;
-import android.util.DisplayMetrics;
 import android.util.Log;
 import android.view.ContextThemeWrapper;
-import android.view.Display;
 import android.view.Gravity;
 import android.view.LayoutInflater;
 import android.view.MotionEvent;
@@ -45,7 +37,6 @@ import com.patricia.overlay.vision.BoardDetector;
 import com.patricia.overlay.vision.PieceClassifier;
 
 import java.io.File;
-import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -59,8 +50,6 @@ public final class OverlayService extends Service {
 
     private static final String TAG = "PatriciaOverlay";
     private static final String ACTION_START = "com.patricia.overlay.action.START";
-    private static final String EXTRA_RESULT_CODE = "result_code";
-    private static final String EXTRA_RESULT_DATA = "result_data";
     private static final String EXTRA_SIDE = "side";
     private static final String EXTRA_THINK_MS = "think_ms";
     private static final String EXTRA_LINES = "lines";
@@ -83,10 +72,6 @@ public final class OverlayService extends Service {
     private boolean destroyed;
     private int sessionGen;
     private PatriciaEngine engine;
-    private MediaProjection mediaProjection;
-    private MediaProjection.Callback projectionCallback;
-    private VirtualDisplay virtualDisplay;
-    private ImageReader imageReader;
     private HandlerThread workerThread;
     private Handler workerHandler;
 
@@ -128,6 +113,8 @@ public final class OverlayService extends Service {
     private GameTracker tracker;
     private int lostCount = 0;
     private int rejectCount = 0;
+    private int captureFailCount = 0;
+    private int noAccessCount = 0;
     private String lastCalibrationMessage = "";
 
     private final Runnable tickRunnable = new Runnable() {
@@ -156,12 +143,9 @@ public final class OverlayService extends Service {
         }
     };
 
-    public static Intent startIntent(Context context, int resultCode, Intent data,
-                                     Side side, int thinkMs, int lines) {
+    public static Intent startIntent(Context context, Side side, int thinkMs, int lines) {
         Intent intent = new Intent(context, OverlayService.class);
         intent.setAction(ACTION_START);
-        intent.putExtra(EXTRA_RESULT_CODE, resultCode);
-        intent.putExtra(EXTRA_RESULT_DATA, data);
         intent.putExtra(EXTRA_SIDE, side.isWhite() ? "white" : "black");
         intent.putExtra(EXTRA_THINK_MS, thinkMs);
         intent.putExtra(EXTRA_LINES, lines);
@@ -184,18 +168,10 @@ public final class OverlayService extends Service {
         }
         startForegroundNow();
 
-        int resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, 0);
-        Intent data = intent.getParcelableExtra(EXTRA_RESULT_DATA);
         Side requestedSide = Side.fromPref(intent.getStringExtra(EXTRA_SIDE));
         int requestedThink = Math.max(400, Math.min(6000, intent.getIntExtra(EXTRA_THINK_MS, 1800)));
         int requestedLines = Math.max(1, Math.min(3, intent.getIntExtra(EXTRA_LINES, 3)));
 
-        if (resultCode != android.app.Activity.RESULT_OK || data == null) {
-            Toast.makeText(this, "Screen capture permission is missing.", Toast.LENGTH_LONG).show();
-            Prefs.setRunning(this, false);
-            stopSelf();
-            return START_NOT_STICKY;
-        }
         if (!Settings.canDrawOverlays(this)) {
             Toast.makeText(this, "Allow display over other apps first.", Toast.LENGTH_LONG).show();
             Prefs.setRunning(this, false);
@@ -203,10 +179,10 @@ public final class OverlayService extends Service {
             return START_NOT_STICKY;
         }
         try {
-            startSession(resultCode, data, requestedSide, requestedThink, requestedLines);
+            startSession(requestedSide, requestedThink, requestedLines);
         } catch (Exception e) {
             Log.e(TAG, "Could not start overlay session", e);
-            Toast.makeText(this, "Could not start screen capture: " + e.getMessage(), Toast.LENGTH_LONG).show();
+            Toast.makeText(this, "Could not start the overlay: " + e.getMessage(), Toast.LENGTH_LONG).show();
             shutdownSession();
             Prefs.setRunning(this, false);
             stopSelf();
@@ -260,9 +236,9 @@ public final class OverlayService extends Service {
             builder.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE);
         }
         Notification notification = builder.build();
-        if (Build.VERSION.SDK_INT >= 29) {
+        if (Build.VERSION.SDK_INT >= 34) {
             startForeground(NOTIFICATION_ID, notification,
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION);
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
         } else {
             startForeground(NOTIFICATION_ID, notification);
         }
@@ -272,8 +248,7 @@ public final class OverlayService extends Service {
     // Session setup and teardown
     // ---------------------------------------------------------------------
 
-    private void startSession(int resultCode, Intent data, Side requestedSide,
-                              int requestedThink, int requestedLines) {
+    private void startSession(Side requestedSide, int requestedThink, int requestedLines) {
         shutdownSession();
         sessionGen++;
         final int gen = sessionGen;
@@ -295,6 +270,8 @@ public final class OverlayService extends Service {
             tracker = null;
             lostCount = 0;
             rejectCount = 0;
+            captureFailCount = 0;
+            noAccessCount = 0;
             lastCalibrationMessage = "";
         }
 
@@ -308,32 +285,7 @@ public final class OverlayService extends Service {
         workerThread.start();
         workerHandler = new Handler(workerThread.getLooper());
 
-        // Capture.
-        MediaProjectionManager manager =
-                (MediaProjectionManager) getSystemService(MEDIA_PROJECTION_SERVICE);
-        mediaProjection = manager.getMediaProjection(resultCode, data);
-        if (mediaProjection == null) {
-            throw new IllegalStateException("Screen capture was not granted");
-        }
-        projectionCallback = new MediaProjection.Callback() {
-            @Override
-            public void onStop() {
-                mainHandler.post(() -> {
-                    if (gen == sessionGen && !destroyed && sessionActive) {
-                        Toast.makeText(OverlayService.this,
-                                "Screen capture stopped by the system.", Toast.LENGTH_LONG).show();
-                        stopSelf();
-                    }
-                });
-            }
-        };
-        mediaProjection.registerCallback(projectionCallback, mainHandler);
-        imageReader = ImageReader.newInstance(capW, capH, PixelFormat.RGBA_8888, 3);
-        int densityDpi = getResources().getDisplayMetrics().densityDpi;
-        virtualDisplay = mediaProjection.createVirtualDisplay("PatriciaCapture",
-                capW, capH, densityDpi, DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-                imageReader.getSurface(), null, workerHandler);
-
+        // Capture is provided by PatriciaAccessibilityService (takeScreenshot).
         buildOverlays();
         sessionActive = true;
 
@@ -404,31 +356,6 @@ public final class OverlayService extends Service {
             engine.close();
             engine = null;
         }
-        if (virtualDisplay != null) {
-            try {
-                virtualDisplay.release();
-            } catch (Exception ignored) {
-            }
-            virtualDisplay = null;
-        }
-        if (imageReader != null) {
-            try {
-                imageReader.close();
-            } catch (Exception ignored) {
-            }
-            imageReader = null;
-        }
-        if (mediaProjection != null) {
-            try {
-                if (projectionCallback != null) {
-                    mediaProjection.unregisterCallback(projectionCallback);
-                }
-                mediaProjection.stop();
-            } catch (Exception ignored) {
-            }
-            mediaProjection = null;
-            projectionCallback = null;
-        }
         if (arrowView != null) {
             try {
                 windowManager.removeView(arrowView);
@@ -463,24 +390,9 @@ public final class OverlayService extends Service {
     // ---------------------------------------------------------------------
 
     private void measureScreen() {
-        if (Build.VERSION.SDK_INT >= 30) {
-            Rect bounds = windowManager.getMaximumWindowMetrics().getBounds();
-            screenW = bounds.width();
-            screenH = bounds.height();
-        } else {
-            DisplayManager dm = (DisplayManager) getSystemService(DISPLAY_SERVICE);
-            Display display = dm.getDisplay(Display.DEFAULT_DISPLAY);
-            DisplayMetrics metrics = new DisplayMetrics();
-            if (display != null) {
-                display.getRealMetrics(metrics);
-                screenW = metrics.widthPixels;
-                screenH = metrics.heightPixels;
-            } else {
-                metrics = getResources().getDisplayMetrics();
-                screenW = metrics.widthPixels;
-                screenH = metrics.heightPixels;
-            }
-        }
+        Rect bounds = windowManager.getMaximumWindowMetrics().getBounds();
+        screenW = bounds.width();
+        screenH = bounds.height();
     }
 
     private int getStatusBarHeightPx() {
@@ -703,36 +615,78 @@ public final class OverlayService extends Service {
     // ---------------------------------------------------------------------
 
     private void captureFrame(int epoch) {
-        Frame frame = null;
-        try {
-            if (imageReader == null) return;
-            Image image = imageReader.acquireLatestImage();
-            if (image != null) {
-                try {
-                    frame = imageToFrame(image);
-                } finally {
-                    image.close();
-                }
-            }
-        } catch (Exception e) {
-            Log.w(TAG, "Frame capture failed", e);
+        PatriciaAccessibilityService service = PatriciaAccessibilityService.getInstance();
+        if (service == null) {
+            finishCapture(epoch, null,
+                    PatriciaAccessibilityService.ERROR_NO_ACCESS, "Accessibility service is off");
+            return;
         }
+        service.captureScreen(command -> {
+            Handler h = workerHandler;
+            if (h != null) h.post(command);
+        }, new PatriciaAccessibilityService.CaptureCallback() {
+            @Override
+            public void onCaptured(Bitmap bitmap) {
+                Frame frame = null;
+                try {
+                    frame = bitmapToFrame(bitmap);
+                } catch (Exception e) {
+                    Log.w(TAG, "Frame conversion failed", e);
+                } finally {
+                    bitmap.recycle();
+                }
+                finishCapture(epoch, frame, 0, null);
+            }
 
+            @Override
+            public void onFailed(int errorCode, String message) {
+                finishCapture(epoch, null, errorCode, message);
+            }
+        });
+    }
+
+    private void finishCapture(int epoch, Frame frame, int errorCode, String errorMessage) {
         mainHandler.post(() -> {
             if (!sessionActive || destroyed) return;
             if (arrowView != null) arrowView.setVisibility(View.VISIBLE);
             if (panel != null) panel.setVisibility(View.VISIBLE);
         });
 
-        try {
-            if (frame != null) processFrame(frame, epoch);
-        } catch (Exception e) {
-            Log.e(TAG, "Frame processing failed", e);
-        } finally {
-            frameBusy = false;
-            if (sessionActive && !destroyed && workerHandler != null) {
-                workerHandler.postDelayed(tickRunnable, CAPTURE_PERIOD_MS);
+        long nextDelay = CAPTURE_PERIOD_MS;
+        if (frame != null) {
+            captureFailCount = 0;
+            noAccessCount = 0;
+            try {
+                processFrame(frame, epoch);
+            } catch (Exception e) {
+                Log.e(TAG, "Frame processing failed", e);
             }
+        } else if (errorCode == PatriciaAccessibilityService.ERROR_INTERVAL_SHORT) {
+            nextDelay = 220;
+        } else if (errorCode == PatriciaAccessibilityService.ERROR_NO_ACCESS) {
+            noAccessCount++;
+            nextDelay = 400;
+            if (noAccessCount >= 6) {
+                mainHandler.post(() -> {
+                    if (epoch == uiEpoch && !destroyed) {
+                        Toast.makeText(OverlayService.this,
+                                "Accessibility service is off. Turn it on again to keep reading the board.",
+                                Toast.LENGTH_LONG).show();
+                        stopSelf();
+                    }
+                });
+            }
+        } else {
+            captureFailCount++;
+            Log.w(TAG, "Frame capture failed: " + errorMessage);
+            if (captureFailCount == 3) {
+                postStatus(epoch, "Screen read failed — keep Lichess on screen.", TONE_WARN);
+            }
+        }
+
+        frameBusy = false;
+        if (sessionActive && !destroyed && workerHandler != null) {
+            workerHandler.postDelayed(tickRunnable, nextDelay);
         }
     }
 
@@ -748,48 +702,18 @@ public final class OverlayService extends Service {
         }
     }
 
-    private Frame imageToFrame(Image image) {
-        int w = image.getWidth();
-        int h = image.getHeight();
-        Image.Plane plane = image.getPlanes()[0];
-        int pixelStride = plane.getPixelStride();
-        int rowStride = plane.getRowStride();
-        if (pixelStride != 4) return null;
-        ByteBuffer buffer = plane.getBuffer();
-
-        try {
-            int rowPadding = Math.max(0, rowStride - pixelStride * w);
-            int paddedW = w + rowPadding / pixelStride;
-            Bitmap padded = Bitmap.createBitmap(paddedW, h, Bitmap.Config.ARGB_8888);
-            buffer.rewind();
-            padded.copyPixelsFromBuffer(buffer);
-            int[] all = new int[paddedW * h];
-            padded.getPixels(all, 0, paddedW, 0, 0, paddedW, h);
-            padded.recycle();
-            if (paddedW == w) return new Frame(w, h, all);
-            int[] argb = new int[w * h];
-            for (int y = 0; y < h; y++) {
-                System.arraycopy(all, y * paddedW, argb, y * w, w);
-            }
-            return new Frame(w, h, argb);
-        } catch (Exception e) {
-            // Fallback: read rows directly from the buffer.
-            buffer.rewind();
-            int[] argb = new int[w * h];
-            for (int y = 0; y < h; y++) {
-                int rowStart = y * rowStride;
-                for (int x = 0; x < w; x++) {
-                    int off = rowStart + x * pixelStride;
-                    if (off + 3 >= buffer.limit()) break;
-                    int r = buffer.get(off) & 0xFF;
-                    int g = buffer.get(off + 1) & 0xFF;
-                    int b = buffer.get(off + 2) & 0xFF;
-                    int a = buffer.get(off + 3) & 0xFF;
-                    argb[y * w + x] = (a << 24) | (r << 16) | (g << 8) | b;
-                }
-            }
-            return new Frame(w, h, argb);
+    private Frame bitmapToFrame(Bitmap source) {
+        int srcW = source.getWidth();
+        int srcH = source.getHeight();
+        if (srcW <= 0 || srcH <= 0) return null;
+        Bitmap scaled = source;
+        if (srcW != capW || srcH != capH) {
+            scaled = Bitmap.createScaledBitmap(source, capW, capH, true);
         }
+        int[] argb = new int[capW * capH];
+        scaled.getPixels(argb, 0, capW, 0, 0, capW, capH);
+        if (scaled != source) scaled.recycle();
+        return new Frame(capW, capH, argb);
     }
 
     private void processFrame(Frame f, int epoch) {
@@ -813,8 +737,8 @@ public final class OverlayService extends Service {
             }
             lostCount = 0;
 
-            float sx = screenW / (float) capW;
-            float sy = screenH / (float) capH;
+            float sx = screenW / (float) f.w;
+            float sy = screenH / (float) f.h;
             final RectF sb = new RectF(
                     board.left * sx, board.top * sy,
                     (board.left + board.side) * sx, (board.top + board.side) * sy);
@@ -1062,6 +986,8 @@ public final class OverlayService extends Service {
             tracker = null;
             rejectCount = 0;
             lostCount = 0;
+            captureFailCount = 0;
+            noAccessCount = 0;
             lastCalibrationMessage = "";
         }
         tvHeadline.setText("Show starting position");

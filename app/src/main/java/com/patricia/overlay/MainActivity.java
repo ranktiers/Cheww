@@ -1,25 +1,28 @@
 package com.patricia.overlay;
 
 import android.Manifest;
+import android.accessibilityservice.AccessibilityServiceInfo;
 import android.app.Activity;
 import android.content.Intent;
 import android.content.pm.PackageManager;
-import android.media.projection.MediaProjectionManager;
+import android.content.pm.ServiceInfo;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.provider.Settings;
 import android.view.View;
+import android.view.accessibility.AccessibilityManager;
 import android.widget.SeekBar;
 import android.widget.TextView;
 import android.widget.Toast;
 
 import com.patricia.overlay.chess.Side;
 
+import java.util.List;
+
 /** Permission flow, settings, and launch screen. */
 public final class MainActivity extends Activity {
 
-    private static final int REQ_CAPTURE = 41;
     private static final int REQ_NOTIFICATIONS = 42;
 
     private boolean pendingStart;
@@ -109,9 +112,13 @@ public final class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         if (pendingStart) {
-            if (Settings.canDrawOverlays(this)) {
+            if (!Settings.canDrawOverlays(this)) {
+                // Still waiting for the overlay permission.
+            } else if (!isAccessibilityEnabled()) {
+                // Still waiting for the accessibility service.
+            } else {
                 pendingStart = false;
-                ensureNotificationThenCapture();
+                ensureNotificationThenStart();
             }
         }
         refreshRunningState();
@@ -160,11 +167,43 @@ public final class MainActivity extends Activity {
             }
             return;
         }
-        pendingStart = false;
-        ensureNotificationThenCapture();
+        continueStart();
     }
 
-    private void ensureNotificationThenCapture() {
+    private void continueStart() {
+        if (!isAccessibilityEnabled()) {
+            pendingStart = true;
+            Toast.makeText(this, "Turn on Patricia Overlay in Accessibility, then come back.",
+                    Toast.LENGTH_LONG).show();
+            try {
+                startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
+            } catch (Exception e) {
+                Toast.makeText(this, "Open Settings > Accessibility and turn on Patricia Overlay.",
+                        Toast.LENGTH_LONG).show();
+            }
+            return;
+        }
+        pendingStart = false;
+        ensureNotificationThenStart();
+    }
+
+    private boolean isAccessibilityEnabled() {
+        AccessibilityManager am = (AccessibilityManager) getSystemService(ACCESSIBILITY_SERVICE);
+        if (am == null) return false;
+        List<AccessibilityServiceInfo> enabled =
+                am.getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK);
+        if (enabled == null) return false;
+        String pkg = getPackageName();
+        String cls = PatriciaAccessibilityService.class.getName();
+        for (AccessibilityServiceInfo info : enabled) {
+            if (info.getResolveInfo() == null || info.getResolveInfo().serviceInfo == null) continue;
+            ServiceInfo si = info.getResolveInfo().serviceInfo;
+            if (pkg.equals(si.packageName) && cls.equals(si.name)) return true;
+        }
+        return false;
+    }
+
+    private void ensureNotificationThenStart() {
         if (Build.VERSION.SDK_INT >= 33
                 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
                 != PackageManager.PERMISSION_GRANTED
@@ -173,7 +212,7 @@ public final class MainActivity extends Activity {
             requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, REQ_NOTIFICATIONS);
             return;
         }
-        launchCaptureConsent();
+        startOverlay();
     }
 
     @Override
@@ -181,40 +220,14 @@ public final class MainActivity extends Activity {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
         if (requestCode == REQ_NOTIFICATIONS) {
             // The foreground service still runs if notifications are denied.
-            launchCaptureConsent();
+            startOverlay();
         }
     }
 
-    private void launchCaptureConsent() {
-        MediaProjectionManager manager =
-                (MediaProjectionManager) getSystemService(MEDIA_PROJECTION_SERVICE);
-        if (manager == null) {
-            Toast.makeText(this, "Screen capture is not available on this device.", Toast.LENGTH_LONG).show();
-            return;
-        }
-        try {
-            startActivityForResult(manager.createScreenCaptureIntent(), REQ_CAPTURE);
-        } catch (Exception e) {
-            Toast.makeText(this, "Could not open the screen capture dialog.", Toast.LENGTH_LONG).show();
-        }
-    }
-
-    @Override
-    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
-        super.onActivityResult(requestCode, resultCode, data);
-        if (requestCode != REQ_CAPTURE) return;
-        if (resultCode != RESULT_OK || data == null) {
-            Toast.makeText(this, "Screen capture was not allowed. The overlay needs it to read the board.",
-                    Toast.LENGTH_LONG).show();
-            return;
-        }
-        Intent service = OverlayService.startIntent(this, resultCode, data,
+    private void startOverlay() {
+        Intent service = OverlayService.startIntent(this,
                 sideWhite ? Side.WHITE : Side.BLACK, thinkMs, threeLines ? 3 : 1);
-        if (Build.VERSION.SDK_INT >= 26) {
-            startForegroundService(service);
-        } else {
-            startService(service);
-        }
+        startForegroundService(service);
         Prefs.setRunning(this, true);
         refreshRunningState();
         Toast.makeText(this, "Overlay started. Open Lichess on the starting board.", Toast.LENGTH_LONG).show();

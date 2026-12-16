@@ -4,11 +4,15 @@ An Android overlay that reads a Lichess board from the screen, runs the
 [Patricia 5.1](https://github.com/Adam-Kulju/Patricia) chess engine, and draws
 the best moves and arrows on top of the Lichess app.
 
+It does not use screen share (MediaProjection). It reads the screen through
+an Android accessibility service, so there is no screen share dialog and no
+cast icon.
+
 ## Install
 
 The release APK is in `dist/patricia-overlay-arm64-v8a-release.apk`.
 
-- Android 8.0 (API 26) or newer, **arm64-v8a only**.
+- Android 11 (API 30) or newer, **arm64-v8a only**.
 - Copy the APK to the phone, allow install from unknown sources, and open it.
 - You do not need Android Studio or a PC after install.
 - The debug APK (`dist/patricia-overlay-arm64-v8a-debug.apk`) is also there.
@@ -21,9 +25,12 @@ The release APK is in `dist/patricia-overlay-arm64-v8a-release.apk`.
 2. Pick your colour (White or Black), the number of lines (1 or 3), and think
    time (0.50 s to 5.00 s). Tap **Start overlay**.
 3. Allow **display over other apps** when asked. Return to the app.
-4. Allow **screen capture** in the system dialog. The app asks for this to
-   read the board. It also asks for notification permission so the service can
-   keep running; the overlay still works if you deny notifications.
+4. Turn on **Patricia Overlay** in **Settings → Accessibility**. Return to the
+   app. The app asks for notification permission so the service can keep
+   running; the overlay still works if you deny notifications.
+   - On Android 13 and newer, the switch can be greyed out for apps installed
+     from an APK. Open **Settings → Apps → Patricia Overlay → three dots →
+     Allow restricted settings**, then turn the switch on.
 5. Open the **Lichess** app and show the board in the **starting position**
    with your colour at the bottom (normal orientation). The overlay calibrates
    the pieces from that frame, then reads every move from the game. On your
@@ -39,8 +46,10 @@ below the board.
 
 ## How it works
 
-- Screen capture via `MediaProjection` in a foreground service. Frames are
-  read at most once every 0.56 s and scaled to a 960 px long edge.
+- Screen reading via `PatriciaAccessibilityService` (`takeScreenshot`). The
+  service only takes screenshots; it does not read text or control other
+  apps. Frames are read at most once every 0.56 s and scaled to a 960 px long
+  edge.
 - `BoardDetector` finds the 8x8 board with a checker-pattern search and edge
   alignment. `PieceClassifier` learns the piece images and colours from the
   starting position, then classifies each square on every frame.
@@ -92,9 +101,12 @@ supported. The APK contains only arm64-v8a native code.
 
 ## Limits
 
+- The accessibility service must stay on while the overlay runs. If you turn
+  it off, the overlay stops.
 - The board must be fully visible on screen and match the starting position
   when you calibrate. The app tracks the game from that frame onward; it does
   not read a position in the middle of a game.
 - The board theme can be any colour scheme, but the piece images must be the
   ones on screen when you calibrate, on that board size.
 - The overlay briefly hides its arrows during each screen read.
+- The app has not been tested on a phone yet.

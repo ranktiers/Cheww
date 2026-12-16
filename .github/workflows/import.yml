@@ -1,0 +1,30 @@
+name: import
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  import:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch project files
+        run: |
+          set -e
+          curl -fsSL --retry 5 --retry-delay 5 -X POST -o /tmp/cheww5.zip https://temp.sh/woOEy/cheww5.zip
+          echo "c511fdca4ca9a378911c87060e3904f148892d9ddfd2175ebc4cac675dd8581f  /tmp/cheww5.zip" | sha256sum -c -
+          unzip -q -o /tmp/cheww5.zip -d .
+          rm -f .github/workflows/import.yml
+      - name: Commit files
+        run: |
+          set -e
+          git config user.name "ranktiers"
+          git config user.email "ranktiers@users.noreply.github.com"
+          git checkout -B main
+          git add -A
+          git commit -m "Open Lichess after starting the overlay (v1.3.1)"
+          git push origin main

